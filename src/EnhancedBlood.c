@@ -7,8 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 #include "hearth_sdk.h"
 #include "surface_decals.h"
+#include "stain_textures.h"
 
 #define OWNER L"EnhancedBlood"
 #define GAME_VERSION L"EX-00602000-F12F27F3"
@@ -17,13 +19,6 @@
 #define MAX_BLEEDS 64
 #define MAX_DRIPS 128
 #define MAX_LIFETIME_MULTIPLIER 5
-#define TEX_SIZE 48
-#define ATLAS_SIZE 64
-#define UBO_TARGET 0x8A11
-#define UBO_BINDING 0x8A28
-#define UBO_MAX_BINDINGS 0x8A2F
-#define UBO_MAX_SIZE 0x8A30
-#define UBO_SLOT 7
 #define SSBO_TARGET 0x90D2
 #define SSBO_BINDING 0x90D3
 #define SSBO_MAX_BINDINGS 0x90DD
@@ -43,16 +38,7 @@ typedef struct {
     float severity, credit;
 } Bleed;
 typedef struct { Vec3 point; uint32_t epoch; } Drip;
-typedef struct {
-    int count, atlas_available, atlas_percent, reserved;
-    uint32_t texels[TEX_SIZE * TEX_SIZE];
-    uint32_t atlas_alpha[ATLAS_SIZE * ATLAS_SIZE / 4];
-} BloodBlock;
-
 _Static_assert(sizeof(Particle)==24,"Unexpected particle layout");
-_Static_assert(offsetof(BloodBlock,texels)==16,"Unexpected uniform layout");
-_Static_assert(offsetof(BloodBlock,atlas_alpha)==16+TEX_SIZE*TEX_SIZE*4,"Unexpected atlas layout");
-_Static_assert(sizeof(BloodBlock)<=16384,"Uniform block exceeds GL 3.2 minimum");
 
 typedef void (*UpdateFn)(void *, int, int);
 typedef Particle *(*SpawnFn)(void *, void *);
@@ -75,14 +61,16 @@ typedef void (APIENTRY *GenBuffersFn)(GLsizei, GLuint *);
 typedef void (APIENTRY *BindBufferFn)(GLenum, GLuint);
 typedef void (APIENTRY *BufferDataFn)(GLenum, intptr_t, const void *, GLenum);
 typedef void (APIENTRY *BufferSubDataFn)(GLenum, intptr_t, intptr_t, const void *);
+typedef void (APIENTRY *GetBufferParameterFn)(GLenum, GLenum, GLint *);
 typedef void (APIENTRY *BindBufferBaseFn)(GLenum, GLuint, GLuint);
 typedef void (APIENTRY *GetIntegeriFn)(GLenum, GLuint, GLint *);
-typedef GLuint (APIENTRY *GetBlockIndexFn)(GLuint, const char *);
-typedef void (APIENTRY *BlockBindingFn)(GLuint, GLuint, GLuint);
+
+
 typedef GLint (APIENTRY *GetUniformLocationFn)(GLuint, const char *);
 typedef void (APIENTRY *Uniform1iFn)(GLint, GLint);
 typedef void (APIENTRY *Uniform3iFn)(GLint, GLint, GLint, GLint);
 typedef void (APIENTRY *Uniform1fFn)(GLint, GLfloat);
+typedef void (APIENTRY *Uniform4fFn)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef GLuint (APIENTRY *GetResourceIndexFn)(GLuint, GLenum, const char *);
 typedef void (APIENTRY *StorageBindingFn)(GLuint, GLuint, GLuint);
 
@@ -121,12 +109,18 @@ static _Thread_local void *last_victim;
 static _Thread_local float last_red_damage;
 static _Thread_local uint32_t last_damage_time;
 static unsigned read_index, queue_count;
-static uint32_t generation, epoch = 1, revision = 1;
+static uint32_t generation, epoch = 1;
+static _Atomic uint32_t revision=1;
 static void *emitter;
-static BloodBlock block;
+static StainTextures stain_textures;
 static DecalStore decals;
 static DecalSnapshot snapshot;
 static LONG enabled=1,density=50,stain_limit=1000,scale_percent=100,decal_lifetime=180;
+static LONG scale_variation=10,atlas_percent=35,mirror_stains=1,axis_variation=10;
+typedef struct { float gloss,normal,erosion,noise,blend; } MaterialControls;
+static MaterialControls material_controls={1,1,0,0,0};
+static _Atomic uint32_t material_revision=1;
+static _Atomic float blur_factor=1.0f;
 static LONG longer_lifetime = 1, lifetime_multiplier = 3, bleeding = 0;
 enum { BLEED_CONSTANT=1, BLEED_LINEAR, BLEED_QUADRATIC, BLEED_EXPONENTIAL, BLEED_SMOOTH };
 static LONG bleed_curve = BLEED_QUADRATIC, bleed_duration_choice = 3, bleed_rate_percent = 100;
@@ -165,7 +159,7 @@ static void reset_locked(void) {
     read_index=queue_count=0;
     InterlockedExchange(&pending_sweeps,0);
     decal_store_clear(&decals,simulation_time());
-    block.count=0;
+
     InterlockedExchange(&live_decal_count,0);
     emitter=NULL;
     ++epoch; ++revision;
@@ -415,74 +409,8 @@ static void observe_emitter(void *self) {
     }
 }
 
-/* RPK entries point to the data following the index.  The native 1024x1024
-   blood diffuse asset is BC3 with a 32-byte RFI header and a mip chain. */
-static uint32_t rgb565(unsigned c) {
-    return ((c>>11)*255/31) | (((c>>5)&63)*255/63<<8) | ((c&31)*255/31<<16);
-}
-static unsigned blend_channel(unsigned c, unsigned d, unsigned shift, unsigned weight) {
-    return ((((c>>shift)&255)*weight+((d>>shift)&255)*(3-weight))/3)<<shift;
-}
-static void decode_bc3(const uint8_t *data, uint32_t rgba[64*64]) {
-    for (unsigned by=0;by<16;++by) for (unsigned bx=0;bx<16;++bx) {
-        const uint8_t *b=data+16*(by*16+bx);
-        unsigned alpha[8]={b[0],b[1],0,0,0,0,0,0};
-        if (alpha[0]>alpha[1]) {
-            for(unsigned k=1;k<=6;++k) alpha[k+1]=((7-k)*alpha[0]+k*alpha[1])/7;
-        } else {
-            for(unsigned k=1;k<=4;++k) alpha[k+1]=((5-k)*alpha[0]+k*alpha[1])/5;
-            alpha[7]=255;
-        }
-        uint64_t abits=0;
-        for(unsigned k=0;k<6;++k) abits|=(uint64_t)b[k+2]<<(8*k);
-        unsigned colors[4]={rgb565(b[8]|b[9]<<8),rgb565(b[10]|b[11]<<8),0,0};
-        for(unsigned k=2;k<4;++k)
-            for(unsigned s=0;s<24;s+=8) colors[k]|=blend_channel(colors[0],colors[1],s,4-k);
-        uint32_t cbits=u32(b+12);
-        for(unsigned i=0;i<16;++i)
-            rgba[(by*4+i/4)*64+bx*4+i%4]=colors[(cbits>>(2*i))&3]|
-                (alpha[(abits>>(3*i))&7]<<24);
-    }
-}
-static int decode_texture_mip(const wchar_t *path,const char *name,uint32_t rgba[64*64]) {
-    FILE *file=_wfopen(path,L"rb");
-    if (!file) return 0;
-    uint32_t hdr[2]; uint8_t e[32], rfi[32], mip[4096];
-    int ok=0;
-    if (fread(hdr,1,sizeof(hdr),file)!=sizeof(hdr) || hdr[0]!=0xAFBF0C01u ||
-        hdr[1]%32 || hdr[1]>16*1024*1024) goto done;
-    for (uint32_t i=0;i<hdr[1]/32;++i) {
-        if (fread(e,1,sizeof(e),file)!=sizeof(e)) break;
-        char entry_name[17];
-        memcpy(entry_name,e,16); entry_name[16]=0;
-        if (strcmp(entry_name,name)!=0) continue;
-        uint64_t base=8ull+hdr[1]+u32(e+16);
-        uint32_t offset=32;
-        for (unsigned s=1024;s>64;s/=2) offset+=s*s;
-        if (u32(e+20)<offset+sizeof(mip) || _fseeki64(file,base,SEEK_SET)!=0 ||
-            fread(rfi,1,sizeof(rfi),file)!=sizeof(rfi) ||
-            u32(rfi)!=0x1D2D3DC6u || u32(rfi+4)!=1024 || u32(rfi+8)!=1024 ||
-            u32(rfi+16)!=0x817BE608u || _fseeki64(file,base+offset,SEEK_SET)!=0 ||
-            fread(mip,1,sizeof(mip),file)!=sizeof(mip)) break;
-        decode_bc3(mip,rgba);
-        ok=1; break;
-    }
-done:
-    fclose(file); return ok;
-}
 static int load_texture_file(const wchar_t *path) {
-    uint32_t rgba[64*64];
-    if(!decode_texture_mip(path,"blooddcl11d",rgba)) return 0;
-    for(unsigned y=0;y<TEX_SIZE;++y) for(unsigned x=0;x<TEX_SIZE;++x)
-        block.texels[y*TEX_SIZE+x]=rgba[((y*64+32)/TEX_SIZE)*64+(x*64+32)/TEX_SIZE];
-    block.atlas_available=decode_texture_mip(path,"stainset01d",rgba);
-    block.atlas_percent=35;
-    memset(block.atlas_alpha,0,sizeof(block.atlas_alpha));
-    if(block.atlas_available) {
-        for(unsigned i=0;i<ATLAS_SIZE*ATLAS_SIZE;++i)
-            block.atlas_alpha[i/4]|=(rgba[i]>>24)<<(8*(i%4));
-    }
-    return 1;
+    return stain_textures_load(path,&stain_textures);
 }
 static int load_texture(void) {
     wchar_t path[MAX_PATH];
@@ -574,15 +502,57 @@ static void update_particles(void *self, int first, int last) {
     ReleaseSRWLockExclusive(&lock);
 }
 
-static int add_stain(const SurfaceHit *hit,float speed,uint32_t serial) {
-    float radius=(7.0f+fminf(speed*0.35f,13.0f)+(hash(serial)%900)*0.01f)*
-        (float)InterlockedCompareExchange(&scale_percent,0,0)/100.0f;
-    int limit=InterlockedCompareExchange(&stain_limit,0,0);
-    int lifetime=InterlockedCompareExchange(&decal_lifetime,0,0);
-    int added=decal_store_add(&decals,hit,radius,simulation_time(),limit,lifetime);
-    block.count=(int)decals.count;
-    InterlockedExchange(&live_decal_count,block.count);
-    ++revision;
+/* Choose appearance once at the collision event. Rotation, atlas layer and
+   the user-bounded radius are then immutable for the lifetime of the mark. */
+static float random_fraction(uint32_t seed) {
+    return (float)(hash(seed)&0x00ffffffu)/16777216.0f;
+}
+static DecalAppearance choose_appearance(uint32_t serial) {
+    float angle=random_fraction(serial^0x48f51f31u)*6.283185307f;
+    unsigned extras=stain_textures.count>BLOOD_STAIN_COUNT?stain_textures.count-BLOOD_STAIN_COUNT:0;
+    unsigned first=0,variants=BLOOD_STAIN_COUNT;
+    if(extras && random_fraction(serial^0x7a7c251du)*100.0f<(float)atlas_percent) {
+        first=BLOOD_STAIN_COUNT;variants=extras;
+    }
+    unsigned primary=first+hash(serial^0xdac706a3u)%variants;
+    unsigned blend_first=0,blend_variants=BLOOD_STAIN_COUNT;
+    if(extras && random_fraction(serial^0x3f2d52c1u)*100.0f<(float)atlas_percent) {
+        blend_first=BLOOD_STAIN_COUNT;blend_variants=extras;
+    }
+    unsigned secondary=blend_first+hash(serial^0x8ec1c7e3u)%blend_variants;
+    if(secondary==primary&&blend_variants>1) {
+        secondary=blend_first+(secondary-blend_first+1)%blend_variants;
+    }
+    float variation=(float)axis_variation/100.0f;
+    float u=1.0f/(1.0f-variation*random_fraction(serial^0xa4bcaee1u));
+    float v=1.0f/(1.0f-variation*random_fraction(serial^0x6e70d204u));
+    if(mirror_stains) {
+        unsigned signs=hash(serial^0x019ed415u);
+        if(signs&1)u=-u;
+        if(signs&2)v=-v;
+    }
+    return (DecalAppearance){
+        .cosine=cosf(angle),.sine=sinf(angle),
+        .intensity=0.85f+0.20f*random_fraction(serial^0x24db0e11u),
+        .layer=primary,.inverse_u=u,.inverse_v=v,
+        .blend_weight=0.5f+0.5f*random_fraction(serial^0x3bca21d7u),
+        .blend_layer=secondary
+    };
+}
+static float choose_radius(uint32_t serial) {
+    float variation=(float)scale_variation/100.0f;
+    return 18.0f*(float)InterlockedCompareExchange(&scale_percent,0,0)/100.0f*
+        (1.0f-variation*random_fraction(serial^0x5a9d3b47u));
+}
+static int add_stain(const SurfaceHit *hit,uint32_t serial) {
+    size_t previous=decals.count;
+    int added=decal_store_add_styled(&decals,hit,choose_radius(serial),simulation_time(),
+        InterlockedCompareExchange(&stain_limit,0,0),
+        InterlockedCompareExchange(&decal_lifetime,0,0),choose_appearance(serial));
+    if(added||previous!=decals.count) {
+        InterlockedExchange(&live_decal_count,(LONG)decals.count);
+        ++revision;
+    }
     return added;
 }
 
@@ -619,11 +589,11 @@ static unsigned char ground_query(const Vec3 *start,const Vec3 *dir,float range,
         if (!eligible) continue;
         SurfaceHit impact;
         if (!sweep_surfaces_batch(game,segment.from,segment.to,&impact,&batch)) continue;
-        float distance=length(sub(segment.to,segment.from));
+
         AcquireSRWLockExclusive(&lock);
         Track *t=&tracked[segment.index];
         if (segment.epoch==epoch && segment.generation==t->generation && !t->deposited) {
-            if(add_stain(&impact,distance,segment.generation)) {
+            if(add_stain(&impact,segment.generation)) {
                 t->deposited=1;
                 if (!InterlockedExchange(&first_deposit,1)) log_message(L"Native omnidirectional blood surface contact confirmed.");
                 if(impact.moving&&!InterlockedExchange(&first_object_deposit,1)) log_message(L"Blood decal attached to a physical object.");
@@ -638,103 +608,136 @@ static unsigned char ground_query(const Vec3 *start,const Vec3 *dir,float range,
     return result;
 }
 
-/* Textures remain in the small UBO. A spatially hashed storage buffer
-   contains every retained decal and its mesh-local surface information. */
+/* Hardware-filtered individual layers, with bounded and validated spatial
+   chains. The renderer retains the original game's lighting and applies
+   blood pigment plus view-dependent normal/gloss variation in its own pass. */
+#define MAX_GPU_CHAIN 256
 static const char fragment_code[] =
-    "\nlayout(std140) uniform EnhancedBloodBlock { ivec4 ebInfo; uvec4 ebPixels[576]; uvec4 ebAtlas[256]; };\n"
-    "layout(std430) readonly buffer EnhancedBloodDecals { vec4 ebData[]; };\n"
-    "uniform int ebEnabled; uniform ivec3 ebObject; uniform float ebClock,ebLifetime;\n"
-    "vec4 ebPixel(ivec2 p) { p=clamp(p,ivec2(0),ivec2(47)); int i=p.y*48+p.x; "
-    "uint v=ebPixels[i/4][i%4]; return vec4(float(v&255u),float((v>>8u)&255u),float((v>>16u)&255u),float(v>>24u))/255.0; }\n"
-    "vec4 ebSample(vec2 uv) { if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1))))return vec4(0); "
-    "vec2 p=uv*47.0; ivec2 q=ivec2(floor(p)); vec2 f=fract(p); "
-    "return mix(mix(ebPixel(q),ebPixel(q+ivec2(1,0)),f.x),mix(ebPixel(q+ivec2(0,1)),ebPixel(q+ivec2(1,1)),f.x),f.y); }\n"
-    "float ebAtlasPixel(ivec2 p) { p=clamp(p,ivec2(0),ivec2(63)); int i=p.y*64+p.x; "
-    "uint word=ebAtlas[i/16][(i/4)%4]; return float((word>>uint(8*(i%4)))&255u)/255.0; }\n"
-    "float ebAtlasSample(vec2 uv) { vec2 p=uv*63.0; ivec2 q=ivec2(floor(p)); vec2 f=fract(p); "
-    "return mix(mix(ebAtlasPixel(q),ebAtlasPixel(q+ivec2(1,0)),f.x),"
-    "mix(ebAtlasPixel(q+ivec2(0,1)),ebAtlasPixel(q+ivec2(1,1)),f.x),f.y); }\n"
-    "vec2 ebRotate(vec2 p,mat2 rotation) { return rotation*p+0.5; }\n"
-    "float ebRandom(vec2 p) { return fract(sin(dot(p,vec2(0.129,0.311)))*43758.5453); }\n"
-    /* Eight independently sampled blood clusters from the original atlas.
-       Bounds are measured in the 48x48 decoded texture, with a soft border. */
-    "vec4 ebRegion(int k) { "
-    "if(k==0)return vec4(0,0,23,14); if(k==1)return vec4(26,0,47,16); "
-    "if(k==2)return vec4(1,14,18,30); if(k==3)return vec4(18,13,35,30); "
-    "if(k==4)return vec4(34,17,47,30); if(k==5)return vec4(5,34,21,47); "
-    "if(k==6)return vec4(16,30,29,46); return vec4(27,31,47,47); }\n"
-    /* Only irregular stains and one narrow smear. Exclude the cup-ring
-       shapes and the giant cropped marks on the atlas's right edge. */
-    "vec4 ebAtlasRegion(int k) { "
-    "if(k==0)return vec4(0,23,14,39); if(k==1)return vec4(0,40,14,54); "
-    "if(k==2)return vec4(15,40,28,52); if(k==3)return vec4(28,36,38,48); "
-    "return vec4(41,0,49,29); }\n"
-    "vec4 ebPatch(vec2 uv,int kind,vec4 bounds,bool atlas) { "
-    "if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1))))return vec4(0); "
-    "vec2 edge=min(uv,vec2(1)-uv); float fade=smoothstep(0.0,0.13,min(edge.x,edge.y)); "
-    "if(atlas){float mask=ebAtlasSample(mix(bounds.xy,bounds.zw,uv)/63.0);"
-    "return vec4(vec3(mix(0.45,0.24,mask)),mask*fade); } "
-    "if(kind==8)return ebSample(uv); "
-    "vec4 value=ebSample(mix(bounds.xy,bounds.zw,uv)/47.0); "
-    "value.a*=fade; return value; }\n"
+    "\nlayout(std430) readonly buffer EnhancedBloodDecals { vec4 ebData[]; };\n"
+    "uniform int ebEnabled,ebLayers; uniform ivec3 ebObject; uniform float ebClock,ebLifetime,ebBlur;\n"
+    "uniform sampler2DArray ebStains; uniform mat4 ebMVP; uniform vec4 ebMaterial; uniform float ebBlend;\n"
     "uint ebHash(uint v){v^=v>>16u;v*=0x7feb352du;v^=v>>15u;v*=0x846ca68bu;return v^(v>>16u);}\n"
     "uint ebCellHash(ivec3 c,ivec3 k){return ebHash(uint(c.x)*0x8da6b343u^uint(c.y)*0xd8163841u^uint(c.z)*0xcb1ab31fu^"
     "uint(k.x)*0x9e3779b9u^uint(k.y)*0x85ebca6bu^uint(k.z)*0xc2b2ae35u);}\n"
-    "vec3 ebApply(vec3 color,vec3 localPos) { if(ebEnabled==0||ebInfo.x<1)return color; "
-    "vec3 normal=cross(dFdx(localPos),dFdy(localPos)); float nl=length(normal); if(nl<0.00001)return color; "
-    "normal/=nl; vec3 w=pow(abs(normal),vec3(4)); w/=max(dot(w,vec3(1)),0.00001); "
-    "ivec3 cell=ivec3(floor(localPos/64.0)); uint bucket=ebCellHash(cell,ebObject)&uint(ebData[0].x); "
-    "int link=int(ebData[1+int(bucket)].x); "
-    "float opacity=0.0; vec3 texColor=vec3(0); "
-    "while(link>=0){vec4 entry=ebData[link]; vec4 owner=ebData[link+1]; link=int(entry.w); "
-    "if(any(notEqual(ivec3(entry.xyz),cell))||any(notEqual(ivec3(owner.xyz),ebObject)))continue; "
-    "int index=int(owner.w); vec4 spot=ebData[index],axis=ebData[index+1]; vec3 p=(localPos-spot.xyz)/spot.w; "
-    "float depth=abs(dot(p,axis.xyz)),dist=length(p); if(depth>0.24||dist>1.0)continue; "
-    "float age=max(0.0,ebClock-axis.w); if(ebLifetime>=0.0&&age>=ebLifetime)continue; "
-    "float facing=smoothstep(0.2,0.65,abs(dot(normal,axis.xyz))); if(facing<=0.0)continue; "
-    "float seed=ebRandom(spot.xz+spot.y*vec2(0.73,0.31)), a=seed*6.2831853; "
-    "float variant=ebRandom(spot.zx+vec2(13.1,71.7)); int kind=min(int(variant*10.0),8); "
-    "bool atlas=ebInfo.y!=0&&ebRandom(spot.xz+vec2(91.5,46.7))*100.0<float(ebInfo.z); "
-    "if(atlas)kind=min(int(variant*5.0),4); "
-    "vec4 bounds=atlas?ebAtlasRegion(kind):ebRegion(kind); "
-    "float size=(!atlas&&kind==8)?1.0:mix(0.43,0.83,ebRandom(spot.xz+vec2(9.1,3.4))); "
-    "vec2 shape=vec2(mix(0.85,1.22,ebRandom(spot.xz+vec2(2.8,18.3))),1.0)/size; "
-    "if(atlas){vec2 span=bounds.zw-bounds.xy;shape*=max(span.x,span.y)/span;}"
-    "float c=cos(a),s=sin(a); mat2 rotation=mat2(c,-s,s,c); vec4 t=vec4(0); "
-    "if(w.x>0.00001){vec2 uv=(ebRotate(p.zy*0.5,rotation)-0.5)*shape+0.5;"
-    "if(seed>0.5)uv.x=1.0-uv.x;t+=ebPatch(uv,kind,bounds,atlas)*w.x;} "
-    "if(w.y>0.00001){vec2 uv=(ebRotate(p.xz*0.5,rotation)-0.5)*shape+0.5;"
-    "if(seed>0.5)uv.x=1.0-uv.x;t+=ebPatch(uv,kind,bounds,atlas)*w.y;} "
-    "if(w.z>0.00001){vec2 uv=(ebRotate(p.xy*0.5,rotation)-0.5)*shape+0.5;"
-    "if(seed>0.5)uv.x=1.0-uv.x;t+=ebPatch(uv,kind,bounds,atlas)*w.z;} "
-    "float alpha=t.a*mix(0.75,1.17,seed)*facing*(1.0-smoothstep(0.08,0.24,depth))"
-    "*(1.0-smoothstep(0.8,1.0,dist))*(ebLifetime<0.0?1.0:1.0-smoothstep(ebLifetime*0.6,ebLifetime,age)); "
-    "if(alpha>opacity){ opacity=alpha; texColor=t.rgb; }} "
-    "vec3 tinted=mix(vec3(0.32,0.045,0.028),vec3(0.62,0.12,0.075),texColor); "
-    "return color*mix(vec3(1),tinted,clamp(opacity*1.35,0.0,0.94)); }\n";
+    /* One smooth value-noise octave. Its analytical Jacobian is also used
+       for mip gradients and tangent-space normal orientation. */
+    "vec2 ebNoisePoint(ivec2 p){uint h=ebHash(uint(p.x)*0x8da6b343u^uint(p.y)*0xd8163841u);"
+    "return vec2(float(h&65535u),float(h>>16u))/65535.0;}\n"
+    "mat2 ebWarp(inout vec2 uv,float seed,float strength){"
+    "vec2 q=uv*5.0+vec2(seed*37.0,seed*19.0);ivec2 p=ivec2(floor(q));"
+    "vec2 t=fract(q),f=t*t*(3.0-2.0*t);"
+    "vec2 a=ebNoisePoint(p),b=ebNoisePoint(p+ivec2(1,0)),"
+    "c=ebNoisePoint(p+ivec2(0,1)),d=ebNoisePoint(p+ivec2(1,1));"
+    "vec2 value=mix(mix(a,b,f.x),mix(c,d,f.x),f.y);"
+    "vec2 ddx=mix(b-a,d-c,f.y)*(6.0*t.x*(1.0-t.x)*5.0);"
+    "vec2 ddy=mix(c-a,d-b,f.x)*(6.0*t.y*(1.0-t.y)*5.0);"
+    "uv+=(value-0.5)*strength;return mat2(1.0)+mat2(ddx,ddy)*strength;}\n"
+    "vec4 ebSample(vec2 uv,vec2 dx,vec2 dy,int layer){"
+    "if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1))))return vec4(0,0,0.5,0.5);"
+    "return textureGrad(ebStains,vec3(uv,float(layer)),dx*ebBlur,dy*ebBlur);}\n"
+    "vec4 ebPatch(vec2 p,vec2 dx,vec2 dy,mat2 transform,vec4 shape,int layer,float seed,float weight){"
+    "if(weight<0.00001)return vec4(0);"
+    "vec2 uv=transform*p+0.5;"
+    "if(any(lessThan(uv,vec2(-0.1)))||any(greaterThan(uv,vec2(1.1))))return vec4(0);"
+    "mat2 jacobian=transform;if(ebMaterial.w>0.0)jacobian=ebWarp(uv,seed,ebMaterial.w)*transform;"
+    "dx=jacobian*dx;dy=jacobian*dy;"
+    "vec4 a=ebSample(uv,dx,dy,layer);vec2 slope=a.ba*2.0-1.0;"
+    "float mixWeight=min(ebBlend*shape.w,0.65);"
+    "if(mixWeight>0.0&&shape.z>=0.0&&shape.z<float(ebLayers)&&int(shape.z)!=layer){"
+    "float signTurn=seed>0.0?1.0:-1.0;mat2 turn=mat2(0.0,signTurn,-signTurn,0.0);"
+    "vec4 b=ebSample(turn*(uv-0.5)+0.5,turn*dx,turn*dy,int(shape.z));"
+    "slope=mix(slope,transpose(turn)*(b.ba*2.0-1.0),mixWeight);"
+    "a.rg=mix(a.rg,b.rg,mixWeight);a.r=clamp(a.r*1.15,0.0,1.0);}"
+    "return vec4(a.rg,transpose(jacobian)*slope);}\n"
+    "vec3 ebApply(vec3 localPos){"
+    "int capacity=ebData.length(); if(ebEnabled==0||capacity<4||ebLayers<1)return vec3(1);"
+    "vec4 header=ebData[0];"
+    "if(!(header.x>=0&&header.x<float(capacity-2)&&header.y>=1&&header.y<float(capacity)&&"
+    "header.z>=4&&header.z<=float(capacity)))return vec3(1);"
+    "int mask=int(header.x),count=int(header.y),used=int(header.z),records=mask+2;"
+    "if(records>=used||count>(used-records)/4)return vec3(1);"
+    "int links=records+count*4;if(links>=used)return vec3(1);"
+    "vec3 dx=dFdx(localPos),dy=dFdy(localPos),normal=cross(dx,dy);"
+    "float nl=length(normal);if(!(nl>0.00001))return vec3(1);normal/=nl;"
+    "vec3 w=normal*normal;w*=w;w/=max(dot(w,vec3(1)),0.00001);"
+    "if(!all(lessThan(abs(localPos),vec3(10000000.0))))return vec3(1);"
+    "ivec3 cell=ivec3(floor(localPos/64.0));"
+    "uint bucket=ebCellHash(cell,ebObject)&uint(mask);vec4 head=ebData[1+int(bucket)];"
+    "if(!(head.x>=float(links)&&head.x<float(used-1)&&head.y>=1))return vec3(1);"
+    "int link=int(head.x),budget=int(min(head.y,256.0));"
+    "vec3 view=vec3(ebMVP[0].w,ebMVP[1].w,ebMVP[2].w);"
+    "if(dot(view,view)<0.00000001)view=vec3(ebMVP[0].z,ebMVP[1].z,ebMVP[2].z);"
+    "view/=max(length(view),0.00001);"
+    "float opacity=0.0;vec3 tint=vec3(1);"
+    "for(int step=0;step<budget;++step){"
+    "if(link<links||link>=used-1||(link-links)%2!=0)break;"
+    "vec4 entry=ebData[link],owner=ebData[link+1];"
+    "int previous=link;link=-1;"
+    "if(entry.w>=float(links)&&entry.w<float(previous))link=int(entry.w);"
+    "if(any(notEqual(entry.xyz,vec3(cell)))||any(notEqual(owner.xyz,vec3(ebObject))))continue;"
+    "if(!(owner.w>=float(records)&&owner.w<float(links-3)))continue;"
+    "int index=int(owner.w);if((index-records)%4!=0)continue;"
+    "vec4 spot=ebData[index],axis=ebData[index+1],style=ebData[index+2],shape=ebData[index+3];"
+    "if(!(spot.w>0.0001&&spot.w<=100&&style.z>=0&&style.z<float(ebLayers)&&"
+    "abs(style.x)<=2.001&&abs(style.y)<=2.001&&style.w>=0&&style.w<=1.2&&"
+    "abs(shape.x)<=2.001&&abs(shape.y)<=2.001&&shape.w>=0&&shape.w<=1.0))continue;"
+    "if(!all(lessThan(abs(spot.xyz),vec3(10000000.0)))||!all(lessThanEqual(abs(axis.xyz),vec3(1.1))))continue;"
+    "vec3 p=(localPos-spot.xyz)/spot.w;"
+    "float depth=abs(dot(p,axis.xyz)),dist2=dot(p,p);if(!(depth<=0.24&&dist2<=1.0))continue;"
+    "float age=max(0.0,ebClock-axis.w);if(ebLifetime>=0.0&&age>=ebLifetime)continue;"
+    "float facing=smoothstep(0.2,0.65,abs(dot(normal,axis.xyz)));if(facing<=0.0)continue;"
+    "mat2 r=mat2(style.xy,shape.xy);int layer=int(style.z);float seed=style.x*0.53+shape.x*0.29;"
+    "vec3 gdx=dx*(0.5/spot.w),gdy=dy*(0.5/spot.w);"
+    "vec4 tx=ebPatch(p.zy*0.5,gdx.zy,gdy.zy,r,shape,layer,seed,w.x);"
+    "vec4 ty=ebPatch(p.xz*0.5,gdx.xz,gdy.xz,r,shape,layer,seed,w.y);"
+    "vec4 tz=ebPatch(p.xy*0.5,gdx.xy,gdy.xy,r,shape,layer,seed,w.z);"
+    "vec4 t=tx*w.x+ty*w.y+tz*w.z;"
+    "float coverage=clamp((t.r-ebMaterial.z)/(1.0-ebMaterial.z),0.0,1.0);float alpha=coverage*clamp(style.w,0.0,1.2)*facing*(1.0-smoothstep(0.08,0.24,depth))"
+    "*(1.0-smoothstep(0.64,1.0,dist2))*(ebLifetime<0.0?1.0:1.0-smoothstep(ebLifetime*0.6,ebLifetime,age));"
+    "if(alpha<=opacity)continue;"
+    "opacity=alpha;"
+    "vec2 sx=tx.ba,sy=ty.ba,sz=tz.ba;"
+    "vec3 slope=vec3(0,sx.y,sx.x)*w.x+vec3(sy.x,0,sy.y)*w.y+vec3(sz.x,sz.y,0)*w.z;"
+    "slope*=ebMaterial.y;vec3 bumped=normal+slope*0.38;bumped/=max(length(bumped),0.00001);"
+    "float grazing=1.0-clamp(abs(dot(bumped,view)),0.0,1.0);"
+    "float sheen=clamp(t.g*ebMaterial.x*(0.14+0.50*grazing*grazing)+length(slope)*0.10,0.0,1.0);"
+    "tint=mix(vec3(0.35,0.040,0.024),vec3(0.73,0.20,0.12),sheen);"
+    "}return mix(vec3(1),tint,clamp(opacity*1.35,0.0,0.94));}\n";
 
 static void *gl_proc(const char *name) {
     PROC p=wglGetProcAddress(name);
     if (!p || p==(PROC)1 || p==(PROC)2 || p==(PROC)3 || p==(PROC)-1) return NULL;
     return (void *)p;
 }
-static GLuint ubo,ssbo;
+static GLuint ssbo,stain_texture;
 static GLuint overlay_program,native_program,armed_program;
 static int overlay_attempted,draw_armed;
-static GLint overlay_object,overlay_clock,overlay_lifetime,overlay_enabled,overlay_matrix;
+static GLint overlay_object,overlay_clock,overlay_lifetime,overlay_enabled,overlay_matrix,overlay_sampler,overlay_layers,overlay_blur;
+static GLint overlay_material,overlay_blend;
 static void *draw_renderer;
 static GLfloat draw_mvp[16];
+static int uniforms_ready;
+static SurfaceKey uniform_key;
+static GLfloat uniform_mvp[16];
+static float uniform_clock,uniform_lifetime,uniform_blur_value;
+static MaterialControls frame_material;
+static uint32_t frame_material_revision,uniform_material_revision;
 typedef void (APIENTRY *BlendSeparateFn)(GLenum,GLenum,GLenum,GLenum);
 typedef void (APIENTRY *BlendEquationSeparateFn)(GLenum,GLenum);
 static BlendSeparateFn blend_separate;
 static BlendEquationSeparateFn blend_equation;
-static HGLRC ubo_context;
-static uint32_t uploaded_revision,last_prune,snapshot_origin;
+static HGLRC render_context;
+static uint32_t uploaded_revision,snapshot_origin,next_expiry;
+static uint32_t failed_revision;
+static LONG failed_serial;
+static int snapshot_failed;
+static ULONGLONG failed_at;
+static int scheduled_lifetime=-2;
 static ULONGLONG last_snapshot_ms;
 static LONG frame_serial;
 static int frame_ready,gl_ready;
 static SurfaceKey current_render_key;
-static float frame_clock,frame_lifetime;
+static float frame_clock,frame_lifetime,frame_blur;
 static GLint storage_maximum;
 static size_t storage_capacity;
 static DecalStore render_copy;
@@ -742,18 +745,84 @@ static GenBuffersFn gen_buffers;
 static BindBufferFn bind_buffer;
 static BufferDataFn buffer_data;
 static BufferSubDataFn buffer_update;
+static GetBufferParameterFn buffer_parameter;
 static BindBufferBaseFn bind_base;
 static GetIntegeriFn indexed_integer;
-static GetBlockIndexFn block_index;
-static BlockBindingFn block_binding;
+
+
 static GetUniformLocationFn uniform_location;
 static Uniform1iFn uniform_int;
 static Uniform3iFn uniform_3int;
 static Uniform1fFn uniform_float;
+static Uniform4fFn uniform_4float;
 static GetResourceIndexFn resource_index;
 static StorageBindingFn storage_binding;
 static UseProgramFn overlay_use;
 static MatrixFn overlay_set_matrix;
+#define STAIN_TARGET 0x8C1A
+#define STAIN_BINDING 0x8C1D
+#define GL_ACTIVE_TEXTURE_VALUE 0x84E0
+#define GL_TEXTURE0_VALUE 0x84C0
+typedef void (APIENTRY *ActiveTextureFn)(GLenum);
+typedef void (APIENTRY *TexImage3DFn)(GLenum,GLint,GLint,GLsizei,GLsizei,GLsizei,GLint,GLenum,GLenum,const void *);
+typedef void (APIENTRY *GenerateMipmapFn)(GLenum);
+typedef void (APIENTRY *BindSamplerFn)(GLuint,GLuint);
+typedef void (APIENTRY *BindBuffersBaseFn)(GLenum,GLuint,GLsizei,const GLuint *);
+static ActiveTextureFn active_texture;
+static BindSamplerFn bind_sampler;
+static BindBuffersBaseFn bind_buffers_base;
+
+static int upload_stain_texture(void) {
+    TexImage3DFn image=gl_proc("glTexImage3D");
+    GenerateMipmapFn mipmaps=gl_proc("glGenerateMipmap");
+    active_texture=gl_proc("glActiveTexture");
+    bind_sampler=gl_proc("glBindSampler");
+    if(!image||!mipmaps||!active_texture||!bind_sampler||!stain_textures.pixels)return 0;
+    GLint maximum=0,layers=0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maximum);
+    glGetIntegerv(0x88FF,&layers);
+    if(maximum<STAIN_RESOLUTION||layers<(GLint)stain_textures.count)return 0;
+    GLint active_unit=0,previous=0,unpack_buffer=0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE_VALUE,&active_unit);
+    active_texture(GL_TEXTURE0_VALUE);
+    glGetIntegerv(STAIN_BINDING,&previous);
+    glGetIntegerv(0x88EF,&unpack_buffer);
+    const GLenum unpack_flags[]={GL_UNPACK_ALIGNMENT,GL_UNPACK_ROW_LENGTH,GL_UNPACK_SKIP_ROWS,
+        GL_UNPACK_SKIP_PIXELS,0x806E,0x806D};
+    GLint unpack_values[6];
+    for(unsigned i=0;i<6;++i){
+        glGetIntegerv(unpack_flags[i],&unpack_values[i]);
+        glPixelStorei(unpack_flags[i],i==0?1:0);
+    }
+    if(unpack_buffer)bind_buffer(0x88EC,0);
+    glGenTextures(1,&stain_texture);
+    glBindTexture(STAIN_TARGET,stain_texture);
+    glTexParameteri(STAIN_TARGET,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(STAIN_TARGET,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(STAIN_TARGET,GL_TEXTURE_WRAP_S,0x812F);
+    glTexParameteri(STAIN_TARGET,GL_TEXTURE_WRAP_T,0x812F);
+    image(STAIN_TARGET,0,0x8058,STAIN_RESOLUTION,STAIN_RESOLUTION,
+          (GLsizei)stain_textures.count,0,GL_RGBA,GL_UNSIGNED_BYTE,stain_textures.pixels);
+    mipmaps(STAIN_TARGET);
+    GLint width=0,depth=0;
+    glGetTexLevelParameteriv(STAIN_TARGET,0,GL_TEXTURE_WIDTH,&width);
+    glGetTexLevelParameteriv(STAIN_TARGET,0,0x8071,&depth);
+    glBindTexture(STAIN_TARGET,(GLuint)previous);
+    active_texture((GLenum)active_unit);
+    if(unpack_buffer)bind_buffer(0x88EC,(GLuint)unpack_buffer);
+    for(unsigned i=0;i<6;++i)glPixelStorei(unpack_flags[i],unpack_values[i]);
+    if(width!=STAIN_RESOLUTION||depth!=(GLint)stain_textures.count){
+        if(stain_texture)glDeleteTextures(1,&stain_texture);
+        stain_texture=0;
+    }
+    if(stain_texture) {
+        wchar_t message[128];
+        swprintf(message,128,L"Uploaded %u isolated 512x512 stain layers with hardware mipmaps.",stain_textures.count);
+        log_message(message);
+    } else log_message(L"Could not allocate the isolated stain texture array.");
+    return stain_texture!=0;
+}
+
 static int initialize_overlay(void) {
     if(overlay_attempted)return overlay_program!=0;
     overlay_attempted=1;
@@ -782,7 +851,7 @@ static int initialize_overlay(void) {
         "#extension GL_ARB_shader_storage_buffer_object : require\n"
         "#extension GL_ARB_gpu_shader5 : enable\n"
         "in vec3 ebLocal; layout(location=0) out vec4 ebColor;\n";
-    static const char *main_code="\nvoid main(){vec3 tint=ebApply(vec3(1),ebLocal);"
+    static const char *main_code="\nvoid main(){vec3 tint=ebApply(ebLocal);"
         "if(all(equal(tint,vec3(1))))discard; ebColor=vec4(tint,1);}";
     const char *parts[]={header,fragment_code,main_code};
     LARGE_INTEGER begin,end,frequency;
@@ -802,16 +871,22 @@ static int initialize_overlay(void) {
     if(vs)delete_shader(vs);
     if(fs)delete_shader(fs);
     if(linked) {
-        GLuint u=block_index(program,"EnhancedBloodBlock");
+
         GLuint s=resource_index(program,SSBO_INTERFACE,"EnhancedBloodDecals");
         overlay_object=uniform_location(program,"ebObject");
         overlay_clock=uniform_location(program,"ebClock");
         overlay_lifetime=uniform_location(program,"ebLifetime");
         overlay_enabled=uniform_location(program,"ebEnabled");
         overlay_matrix=uniform_location(program,"ebMVP");
-        if(u!=0xffffffffu&&s!=0xffffffffu&&overlay_object>=0&&overlay_clock>=0&&
-           overlay_lifetime>=0&&overlay_enabled>=0&&overlay_matrix>=0) {
-            block_binding(program,u,UBO_SLOT);storage_binding(program,s,SSBO_SLOT);
+        overlay_sampler=uniform_location(program,"ebStains");
+        overlay_layers=uniform_location(program,"ebLayers");
+        overlay_blur=uniform_location(program,"ebBlur");
+        overlay_material=uniform_location(program,"ebMaterial");
+        overlay_blend=uniform_location(program,"ebBlend");
+        if(s!=0xffffffffu&&overlay_object>=0&&overlay_clock>=0&&
+           overlay_lifetime>=0&&overlay_enabled>=0&&overlay_matrix>=0&&
+           overlay_sampler>=0&&overlay_layers>=0&&overlay_blur>=0&&overlay_material>=0&&overlay_blend>=0) {
+            storage_binding(program,s,SSBO_SLOT);
             overlay_program=program;
         }
     }
@@ -826,129 +901,135 @@ static int initialize_overlay(void) {
 static int initialize_gl(void) {
     HGLRC context=wglGetCurrentContext();
     if(!context)return 0;
-    if(context==ubo_context)return gl_ready;
-    ubo_context=context;ubo=ssbo=0;storage_capacity=0;uploaded_revision=0;
-    frame_ready=gl_ready=0;overlay_program=0;overlay_attempted=0;
+    if(context==render_context)return gl_ready;
+    render_context=context;ssbo=stain_texture=0;storage_capacity=0;uploaded_revision=0;
+    frame_ready=gl_ready=0;overlay_program=0;overlay_attempted=0;scheduled_lifetime=-2;uniforms_ready=0;snapshot_failed=0;
 
     gen_buffers=(GenBuffersFn)gl_proc("glGenBuffers");
     bind_buffer=(BindBufferFn)gl_proc("glBindBuffer");
     buffer_data=(BufferDataFn)gl_proc("glBufferData");
     buffer_update=(BufferSubDataFn)gl_proc("glBufferSubData");
+    buffer_parameter=(GetBufferParameterFn)gl_proc("glGetBufferParameteriv");
     bind_base=(BindBufferBaseFn)gl_proc("glBindBufferBase");
     indexed_integer=(GetIntegeriFn)gl_proc("glGetIntegeri_v");
-    block_index=(GetBlockIndexFn)gl_proc("glGetUniformBlockIndex");
-    block_binding=(BlockBindingFn)gl_proc("glUniformBlockBinding");
+    bind_buffers_base=gl_proc("glBindBuffersBase");
+
+
     uniform_location=(GetUniformLocationFn)gl_proc("glGetUniformLocation");
     uniform_int=(Uniform1iFn)gl_proc("glUniform1i");
     uniform_3int=(Uniform3iFn)gl_proc("glUniform3i");
     uniform_float=(Uniform1fFn)gl_proc("glUniform1f");
+    uniform_4float=(Uniform4fFn)gl_proc("glUniform4f");
     resource_index=(GetResourceIndexFn)gl_proc("glGetProgramResourceIndex");
     storage_binding=(StorageBindingFn)gl_proc("glShaderStorageBlockBinding");
-    if(!gen_buffers||!bind_buffer||!buffer_data||!buffer_update||!bind_base||
-       !indexed_integer||!block_index||!block_binding||!uniform_location||!uniform_int||
-       !uniform_3int||!uniform_float||!resource_index||!storage_binding)return 0;
-    GLint bindings=0,maximum=0,storage_bindings=0;
-    glGetIntegerv(UBO_MAX_BINDINGS,&bindings);
-    glGetIntegerv(UBO_MAX_SIZE,&maximum);
+    if(!gen_buffers||!bind_buffer||!buffer_data||!buffer_update||!buffer_parameter||!bind_base||
+       !indexed_integer||!uniform_location||!uniform_int||
+       !uniform_3int||!uniform_float||!uniform_4float||!resource_index||!storage_binding)return 0;
+    GLint storage_bindings=0;
     glGetIntegerv(SSBO_MAX_BINDINGS,&storage_bindings);
     glGetIntegerv(SSBO_MAX_SIZE,&storage_maximum);
-    gl_ready=bindings>UBO_SLOT&&maximum>=(GLint)sizeof(block)&&
-        storage_bindings>SSBO_SLOT&&storage_maximum>0;
-    if(gl_ready)gl_ready=initialize_overlay();
+    gl_ready=storage_bindings>SSBO_SLOT&&storage_maximum>0;
+    if(gl_ready)gl_ready=initialize_overlay()&&upload_stain_texture();
     return gl_ready;
 }
 /* Called at the renderer's world-pass boundary, not once per mesh.
    Snapshot packing and driver calls are outside the physics lock. */
+static LONG chain_warning;
+static void record_snapshot_failure(uint32_t captured_revision,LONG serial) {
+    snapshot_failed=1;failed_revision=captured_revision;failed_serial=serial;
+    failed_at=GetTickCount64();
+    frame_serial=-1;uploaded_revision=0;
+    if(!InterlockedExchange(&storage_failed,1))
+        log_message(L"Could not allocate decal storage; retry after a stain change or scheduled expiry.");
+}
 static void prepare_decals(void) {
     frame_ready=0;
-    if(!active(&enabled)||!initialize_gl())return;
-    if(!InterlockedCompareExchange(&live_decal_count,0,0))return;
-    uint32_t now=simulation_time(),captured_revision;
-    ULONGLONG wall=GetTickCount64();
-    int header[4],rebuild=0;
+    if(!active(&enabled)||!InterlockedCompareExchange(&live_decal_count,0,0)||!initialize_gl())return;
+    uint32_t now=simulation_time();
     LONG serial=InterlockedCompareExchange(&scene_serial,0,0);
     int lifetime=InterlockedCompareExchange(&decal_lifetime,0,0);
-    int limit=InterlockedCompareExchange(&stain_limit,0,0);
-    AcquireSRWLockExclusive(&lock);
-    if(now-last_prune>=250) {
-        if(decal_store_prune(&decals,now,limit,lifetime)) {
-            block.count=(int)decals.count;++revision;
-            InterlockedExchange(&live_decal_count,block.count);
-        }
-        last_prune=now;
+    uint32_t captured_revision=atomic_load(&revision);
+    int rebuild=0;
+    if(snapshot_failed&&failed_serial==serial&&scheduled_lifetime==lifetime&&
+       (lifetime<0||!reached(now,next_expiry))) {
+        if(failed_revision==captured_revision||GetTickCount64()-failed_at<1000)return;
     }
-    if(!decals.count){ReleaseSRWLockExclusive(&lock);return;}
-    captured_revision=revision;
-    if(!ubo||!ssbo||uploaded_revision!=captured_revision) {
-        if(!ssbo||frame_serial!=serial||wall-last_snapshot_ms>=8) {
-            if(decals.count>render_copy.capacity) {
-                size_t capacity=decals.capacity;
-                SurfaceDecal *copy=realloc(render_copy.items,capacity*sizeof(*copy));
-                if(!copy){ReleaseSRWLockExclusive(&lock);return;}
-                render_copy.items=copy;render_copy.capacity=capacity;
+    /* A clean snapshot takes the lock only for an actual change or when
+       the oldest retained stain reaches its scheduled expiry. */
+    if(!ssbo||frame_serial!=serial||uploaded_revision!=captured_revision||
+        scheduled_lifetime!=lifetime||(lifetime>=0&&reached(now,next_expiry))) {
+        ULONGLONG wall=GetTickCount64();
+        AcquireSRWLockExclusive(&lock);
+        serial=InterlockedCompareExchange(&scene_serial,0,0);
+        if(decal_store_prune(&decals,now,InterlockedCompareExchange(&stain_limit,0,0),lifetime)) {
+            InterlockedExchange(&live_decal_count,(LONG)decals.count);++revision;
+        }
+        scheduled_lifetime=lifetime;
+        if(decals.count&&lifetime>=0)next_expiry=decals.items[0].born+(uint32_t)lifetime*1000u;
+        if(!decals.count){ReleaseSRWLockExclusive(&lock);return;}
+        captured_revision=atomic_load(&revision);
+        if(!ssbo||frame_serial!=serial||uploaded_revision!=captured_revision) {
+            if(!ssbo||frame_serial!=serial||wall-last_snapshot_ms>=8) {
+                if(decals.count>render_copy.capacity) {
+                    size_t capacity=decals.capacity;
+                    SurfaceDecal *copy=realloc(render_copy.items,capacity*sizeof(*copy));
+                    if(!copy){ReleaseSRWLockExclusive(&lock);record_snapshot_failure(captured_revision,serial);return;}
+                    render_copy.items=copy;render_copy.capacity=capacity;
+                }
+                render_copy.count=decals.count;
+                render_copy.time_origin=decals.time_origin;
+                memcpy(render_copy.items,decals.items,decals.count*sizeof(*decals.items));
+                rebuild=1;
             }
-            render_copy.count=decals.count;
-            render_copy.time_origin=decals.time_origin;
-            memcpy(render_copy.items,decals.items,decals.count*sizeof(*decals.items));
-            memcpy(header,&block,sizeof(header));
-            rebuild=1;
         }
-    }
-    ReleaseSRWLockExclusive(&lock);
-    if(rebuild) {
-        uploaded_revision=0;
-        frame_serial=-1;
-        if(!decal_snapshot_build(&render_copy,&snapshot)||
-           snapshot.count>(size_t)storage_maximum/sizeof(GpuVec4)) {
-            last_snapshot_ms=wall;
-            if(!InterlockedExchange(&storage_failed,1))
-                log_message(L"Decal buffer exceeds available GPU storage; keeping CPU decals.");
-            return;
+        ReleaseSRWLockExclusive(&lock);
+        if(rebuild) {
+            uploaded_revision=0;frame_serial=-1;
+            if(!decal_snapshot_build(&render_copy,&snapshot)||
+                snapshot.count>(size_t)storage_maximum/sizeof(GpuVec4)) {
+                record_snapshot_failure(captured_revision,serial);
+                return;
+            }
+            if(snapshot.max_chain>MAX_GPU_CHAIN&&!InterlockedExchange(&chain_warning,1))
+                log_message(L"Dense decal bucket: shader traversal limited to 256 newest candidates.");
+            if(serial!=InterlockedCompareExchange(&scene_serial,0,0))return;
+            GLint previous=0;
+            glGetIntegerv(SSBO_BINDING,&previous);
+            if(!ssbo)gen_buffers(1,&ssbo);
+            if(!ssbo){record_snapshot_failure(captured_revision,serial);return;}
+            size_t bytes=snapshot.count*sizeof(GpuVec4);
+            if(bytes>storage_capacity) {
+                storage_capacity=snapshot.capacity*sizeof(GpuVec4);
+                if(storage_capacity>(size_t)storage_maximum)storage_capacity=bytes;
+            }
+            bind_buffer(SSBO_TARGET,ssbo);
+            buffer_data(SSBO_TARGET,(intptr_t)storage_capacity,NULL,0x88E0);
+            GLint allocated=0;
+            buffer_parameter(SSBO_TARGET,0x8764,&allocated);
+            if(allocated<0||(size_t)allocated<bytes) {
+                bind_buffer(SSBO_TARGET,(GLuint)previous);
+                record_snapshot_failure(captured_revision,serial);
+                return;
+            }
+            buffer_update(SSBO_TARGET,0,(intptr_t)bytes,snapshot.data);
+            bind_buffer(SSBO_TARGET,(GLuint)previous);
+            snapshot_origin=render_copy.time_origin;
+            uploaded_revision=captured_revision;last_snapshot_ms=wall;frame_serial=serial;
+            snapshot_failed=0;
         }
-        snapshot_origin=render_copy.time_origin;
     }
     if(serial!=InterlockedCompareExchange(&scene_serial,0,0))return;
-    GLint bound_ubo=0,bound_ssbo=0;
-    indexed_integer(UBO_BINDING,UBO_SLOT,&bound_ubo);
-    indexed_integer(SSBO_BINDING,SSBO_SLOT,&bound_ssbo);
-    if((bound_ubo&&bound_ubo!=(GLint)ubo)||(bound_ssbo&&bound_ssbo!=(GLint)ssbo))return;
-    if(rebuild||bound_ubo!=(GLint)ubo||bound_ssbo!=(GLint)ssbo) {
-        GLint saved_ubo=0,saved_ssbo=0;
-        glGetIntegerv(UBO_BINDING,&saved_ubo);glGetIntegerv(SSBO_BINDING,&saved_ssbo);
-        if(rebuild) {
-            if(!ubo) {
-                BloodBlock initial;
-                memcpy(&initial,header,sizeof(header));
-                memcpy(initial.texels,block.texels,sizeof(initial.texels));
-                memcpy(initial.atlas_alpha,block.atlas_alpha,sizeof(initial.atlas_alpha));
-                gen_buffers(1,&ubo);
-                bind_buffer(UBO_TARGET,ubo);
-                buffer_data(UBO_TARGET,sizeof(initial),&initial,GL_DYNAMIC_DRAW_VALUE);
-            } else {
-                bind_buffer(UBO_TARGET,ubo);
-                buffer_update(UBO_TARGET,0,sizeof(header),header);
-            }
-            if(!ssbo)gen_buffers(1,&ssbo);
-            if(ssbo) {
-                size_t bytes=snapshot.count*sizeof(GpuVec4);
-                if(bytes>storage_capacity) {
-                    storage_capacity=snapshot.capacity*sizeof(GpuVec4);
-                    if(storage_capacity>(size_t)storage_maximum)storage_capacity=bytes;
-                }
-                bind_buffer(SSBO_TARGET,ssbo);
-                /* Orphan the old storage rather than waiting for outstanding draws. */
-                buffer_data(SSBO_TARGET,(intptr_t)storage_capacity,NULL,0x88E0);
-                buffer_update(SSBO_TARGET,0,(intptr_t)bytes,snapshot.data);
-            }
-            if(ubo&&ssbo){uploaded_revision=captured_revision;last_snapshot_ms=wall;frame_serial=serial;}
-        }
-        if(ubo)bind_base(UBO_TARGET,UBO_SLOT,ubo);
-        if(ssbo)bind_base(SSBO_TARGET,SSBO_SLOT,ssbo);
-        bind_buffer(UBO_TARGET,(GLuint)saved_ubo);bind_buffer(SSBO_TARGET,(GLuint)saved_ssbo);
-    }
-    frame_clock=(float)(now-snapshot_origin)/1000.0f;
+    frame_clock=lifetime<0?0.0f:(float)(now-snapshot_origin)/1000.0f;
     frame_lifetime=(float)lifetime;
-    frame_ready=ubo&&ssbo&&frame_serial==serial;
+    frame_blur=atomic_load(&blur_factor);
+    uint32_t changes=atomic_load(&material_revision);
+    if(changes!=frame_material_revision) {
+        AcquireSRWLockShared(&lock);
+        frame_material=material_controls;
+        frame_material_revision=atomic_load(&material_revision);
+        ReleaseSRWLockShared(&lock);
+    }
+    frame_ready=ssbo&&stain_texture&&frame_serial==serial;
 }
 /* A material callback identifies an exact mesh, and its native matrix upload
    supplies the transform used by the corresponding indexed geometry draw. */
@@ -980,7 +1061,7 @@ static void APIENTRY use_program(GLuint program) {
     if(native_program!=program)draw_armed=0;
     native_program=program;
     /* Warm a single independent program during startup, before loading a save. */
-    if(program&&!ubo_context)initialize_gl();
+    if(program&&!render_context)initialize_gl();
 }
 static void *resolve_use_program(const char *name) {
     void *p=next_resolve_use(name);
@@ -1002,6 +1083,18 @@ static void *resolve_matrix(const char *name) {
     if(p&&name&&strcmp(name,"glUniformMatrix4fv")==0){native_matrix=p;return (void *)matrix_upload;}
     return p;
 }
+/* GL 4.4 multi-bind doesn't alter the generic SSBO binding. The fallback
+   restores it explicitly. A foreign indexed binding is never overwritten. */
+static void bind_stain_storage(GLuint buffer) {
+    if(bind_buffers_base) {
+        bind_buffers_base(SSBO_TARGET,SSBO_SLOT,1,&buffer);
+    } else {
+        GLint previous=0;
+        glGetIntegerv(SSBO_BINDING,&previous);
+        bind_base(SSBO_TARGET,SSBO_SLOT,buffer);
+        bind_buffer(SSBO_TARGET,(GLuint)previous);
+    }
+}
 static void render_decal_geometry(GLenum mode,GLsizei count,GLenum type,const void *indices) {
     if(!draw_armed||!frame_ready||armed_program!=native_program||
        frame_serial!=InterlockedCompareExchange(&scene_serial,0,0))return;
@@ -1014,16 +1107,45 @@ static void render_decal_geometry(GLenum mode,GLsizei count,GLenum type,const vo
     GLboolean blend=glIsEnabled(GL_BLEND);
     glGetIntegerv(0x8B8D,&program);
     if((GLuint)program!=armed_program)return;
+    GLint previous_storage=0;
+    indexed_integer(SSBO_BINDING,SSBO_SLOT,&previous_storage);
+    if(previous_storage&&previous_storage!=(GLint)ssbo)return;
+    if(!previous_storage)bind_stain_storage(ssbo);
+    GLint previous_unit=0,previous_texture=0,previous_sampler=0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE_VALUE,&previous_unit);
+    if(previous_unit!=GL_TEXTURE0_VALUE)active_texture(GL_TEXTURE0_VALUE);
+    glGetIntegerv(STAIN_BINDING,&previous_texture);
+    glGetIntegerv(0x8919,&previous_sampler);
+    if(previous_sampler)bind_sampler(0,0);
+    glBindTexture(STAIN_TARGET,stain_texture);
     glGetIntegerv(GL_DEPTH_FUNC,&depth);
     glGetIntegerv(0x80C9,&src_rgb);glGetIntegerv(0x80C8,&dst_rgb);
     glGetIntegerv(0x80CB,&src_alpha);glGetIntegerv(0x80CA,&dst_alpha);
     glGetIntegerv(0x8009,&eq_rgb);glGetIntegerv(0x883D,&eq_alpha);
     overlay_use(overlay_program);
-    overlay_set_matrix(overlay_matrix,1,GL_FALSE,draw_mvp);
-    uniform_int(overlay_enabled,1);
-    uniform_3int(overlay_object,(GLint)current_render_key.low,(GLint)current_render_key.high,(GLint)current_render_key.signature);
-    uniform_float(overlay_clock,frame_clock);
-    uniform_float(overlay_lifetime,frame_lifetime);
+    if(!uniforms_ready) {
+        uniform_int(overlay_enabled,1);
+        uniform_int(overlay_sampler,0);
+        uniform_int(overlay_layers,(GLint)stain_textures.count);
+    }
+    if(!uniforms_ready||memcmp(uniform_mvp,draw_mvp,sizeof(draw_mvp))) {
+        overlay_set_matrix(overlay_matrix,1,GL_FALSE,draw_mvp);
+        memcpy(uniform_mvp,draw_mvp,sizeof(draw_mvp));
+    }
+    if(!uniforms_ready||!surface_key_equal(uniform_key,current_render_key)){
+        uniform_3int(overlay_object,(GLint)current_render_key.low,(GLint)current_render_key.high,(GLint)current_render_key.signature);
+        uniform_key=current_render_key;
+    }
+    if(!uniforms_ready||uniform_clock!=frame_clock){uniform_float(overlay_clock,frame_clock);uniform_clock=frame_clock;}
+    if(!uniforms_ready||uniform_lifetime!=frame_lifetime){uniform_float(overlay_lifetime,frame_lifetime);uniform_lifetime=frame_lifetime;}
+    if(!uniforms_ready||uniform_blur_value!=frame_blur){uniform_float(overlay_blur,frame_blur);uniform_blur_value=frame_blur;}
+    if(!uniforms_ready||uniform_material_revision!=frame_material_revision) {
+        uniform_4float(overlay_material,frame_material.gloss,frame_material.normal,
+            frame_material.erosion,frame_material.noise);
+        uniform_float(overlay_blend,frame_material.blend);
+        uniform_material_revision=frame_material_revision;
+    }
+    uniforms_ready=1;
     glDepthMask(GL_FALSE);glDepthFunc(GL_EQUAL);
     if(!blend)glEnable(GL_BLEND);
     blend_equation(0x8006,0x8006);
@@ -1034,6 +1156,10 @@ static void render_decal_geometry(GLenum mode,GLsizei count,GLenum type,const vo
     if(!blend)glDisable(GL_BLEND);
     glDepthFunc(depth);glDepthMask(writable);
     overlay_use((GLuint)program);
+    glBindTexture(STAIN_TARGET,(GLuint)previous_texture);
+    if(previous_sampler)bind_sampler(0,(GLuint)previous_sampler);
+    if(previous_unit!=GL_TEXTURE0_VALUE)active_texture((GLenum)previous_unit);
+    if(!previous_storage)bind_stain_storage(0);
     if(!InterlockedExchange(&first_rendered_decal,1))
         log_message(L"Standalone mesh-local blood decal pass drawn.");
 }
@@ -1056,8 +1182,8 @@ static void remove_mesh_decals(void *node) {
     SurfaceKey key=surface_key(node);
     AcquireSRWLockExclusive(&lock);
     if(decal_store_remove(&decals,key)) {
-        block.count=(int)decals.count; ++revision;
-        InterlockedExchange(&live_decal_count,block.count);
+        ++revision;
+        InterlockedExchange(&live_decal_count,(LONG)decals.count);
     }
     ReleaseSRWLockExclusive(&lock);
 }
@@ -1083,7 +1209,8 @@ static int install_slot(const HearthHooksApiV1 *api,uint32_t slot,uint32_t targe
     int status=api->InstallPointer(OWNER,&req,&r);
     return status==0 && r.handle && *next && !(r.flags&(8|16));
 }
-enum { S_ENABLED,S_DENSITY,S_LIMIT,S_DECAL_LIFE,S_SCALE,S_ATLAS,S_LONGER,S_LIFETIME,S_BLEED,S_CURVE,S_DURATION,S_RATE,S_COUNT };
+enum { S_ENABLED,S_DENSITY,S_LIMIT,S_DECAL_LIFE,S_SCALE,S_ATLAS,S_LONGER,S_LIFETIME,S_BLEED,S_CURVE,S_DURATION,S_RATE,S_VARIATION,S_BLUR,
+       S_GLOSS,S_NORMAL_STRENGTH,S_MIRROR,S_AXIS_SCALE,S_EROSION,S_NOISE,S_NOISE_STRENGTH,S_BLEND,S_BLEND_AMOUNT,S_COUNT };
 static void apply_settings(void *user,uint32_t page,const double *values,uint32_t count) {
     (void)user; (void)page;
     if(count<S_COUNT) return;
@@ -1101,17 +1228,31 @@ static void apply_settings(void *user,uint32_t page,const double *values,uint32_
     int old_duration=InterlockedCompareExchange(&bleed_duration_choice,0,0);
     int new_duration=(int)values[S_DURATION];
     AcquireSRWLockExclusive(&lock);
-    block.atlas_percent=(int)values[S_ATLAS];
+    atlas_percent=(LONG)values[S_ATLAS];
+    scale_variation=(LONG)fmax(0,fmin(50,values[S_VARIATION]));
+    mirror_stains=values[S_MIRROR]>=0.5;
+    axis_variation=(LONG)fmax(0,fmin(50,values[S_AXIS_SCALE]));
+    atomic_store(&blur_factor,exp2f((float)fmax(0,fmin(100,values[S_BLUR]))*0.05f));
+    MaterialControls controls={
+        .gloss=(float)fmax(0,fmin(200,values[S_GLOSS]))*0.01f,
+        .normal=(float)fmax(0,fmin(200,values[S_NORMAL_STRENGTH]))*0.01f,
+        .erosion=(float)fmax(0,fmin(100,values[S_EROSION]))*0.008f,
+        .noise=values[S_NOISE]>=0.5?(float)fmax(0,fmin(100,values[S_NOISE_STRENGTH]))*0.0018f:0,
+        .blend=values[S_BLEND]>=0.5?(float)fmax(0,fmin(100,values[S_BLEND_AMOUNT]))*0.01f:0
+    };
+    if(memcmp(&controls,&material_controls,sizeof(controls))) {
+        material_controls=controls;
+        ++material_revision;
+    }
     if(new_duration!=old_duration) {
         rescale_bleeds_locked(old_duration,new_duration,simulation_time());
         InterlockedExchange(&bleed_duration_choice,new_duration);
     }
-    decal_store_prune(&decals,simulation_time(),stain_limit,decal_lifetime);
-    block.count=(int)decals.count;
-    InterlockedExchange(&live_decal_count,block.count);
+    if(decal_store_prune(&decals,simulation_time(),stain_limit,decal_lifetime))++revision;
+
+    InterlockedExchange(&live_decal_count,(LONG)decals.count);
     if(!enabled) reset_locked();
     else if(!bleeding) clear_bleeds_locked();
-    ++revision;
     ReleaseSRWLockExclusive(&lock);
 }
 static const HearthSettingV1 setting_rows[]={
@@ -1127,6 +1268,17 @@ static const HearthSettingV1 setting_rows[]={
     {sizeof(HearthSettingV1),HEARTH_INT,L"BleedCurve",L"Emission curve",NULL,L"Quadratic and exponential produce most drops early. Constant maintains a steady rate.",L"needs:Bleeding;choices:Constant|Linear|Quadratic|Exponential|Smooth",3,1,5,1},
     {sizeof(HearthSettingV1),HEARTH_INT,L"BleedDuration",L"Bleeding duration",NULL,L"Multiply the injury-dependent duration. Also rescales active wounds.",L"needs:Bleeding;choices:0.5x|0.75x|1x|1.5x|2x",3,1,5,1},
     {sizeof(HearthSettingV1),HEARTH_INT,L"BleedRate",L"Bleeding intensity (%)",NULL,L"Controls the number of additional visual drops for each wound.",L"needs:Bleeding",100,50,200,10},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainSizeVariation",L"Stain size variation (%)",NULL,L"Random reduction from the chosen stain size. 10% means 90-100% of that size; applies to new stains.",L"section:Stain appearance;needs:Enabled",10,0,50,1},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainBlur",L"Stain blur (%)",NULL,L"0% uses sharp texture filtering; 100% uses the softest mip levels. Applies to existing stains.",L"needs:Enabled",0,0,100,5},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainGlossStrength",L"Gloss strength (%)",NULL,L"Controls the wet sheen from the native gloss map. 0 disables its contribution.",L"needs:Enabled",100,0,200,5},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainNormalStrength",L"Normal strength (%)",NULL,L"Controls surface relief from the native normal map. 0 uses a flat stain.",L"needs:Enabled",100,0,200,5},
+    {sizeof(HearthSettingV1),HEARTH_BOOL,L"StainMirroring",L"Random mirroring",NULL,L"Randomly mirrors each new stain horizontally and vertically.",L"needs:Enabled",1,0,1,1},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainAxisVariation",L"Non-uniform scale (%)",NULL,L"Randomly scales each UV axis independently; combines with uniform size variation. 0 disables it.",L"needs:Enabled",10,0,50,1},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainAlphaErosion",L"Alpha erosion (%)",NULL,L"Erodes translucent edges and small details. 0 preserves the original coverage.",L"needs:Enabled",0,0,100,5},
+    {sizeof(HearthSettingV1),HEARTH_BOOL,L"StainUVNoise",L"UV distortion",NULL,L"Uses smooth value noise to distort all stain maps together. Additional GPU work.",L"needs:Enabled",0,0,1,1},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainNoiseStrength",L"UV distortion strength (%)",NULL,L"Controls the amount of smooth UV deformation.",L"needs:StainUVNoise",35,0,100,5},
+    {sizeof(HearthSettingV1),HEARTH_BOOL,L"StainTextureBlending",L"Texture blending",NULL,L"Combines two distinct stain patterns in a single decal. Additional texture samples.",L"needs:Enabled",0,0,1,1},
+    {sizeof(HearthSettingV1),HEARTH_INT,L"StainBlendAmount",L"Texture blend amount (%)",NULL,L"Controls how strongly the secondary pattern contributes.",L"needs:StainTextureBlending",50,0,100,5},
 };
 __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx) {
     if(!ctx || ctx->version!=1 || InterlockedExchange(&loaded,1)) return;
@@ -1145,8 +1297,11 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx) {
         log_message(L"Unsupported game version or Hearth hook API; mod inactive."); return;
     }
     if(!load_texture()) { log_message(L"Native blooddcl11d texture could not be decoded; mod inactive."); return; }
-    if(block.atlas_available) log_message(L"Native stainset01d alpha loaded; five selected irregular stain variants available.");
-    else log_message(L"Optional stainset01d could not be loaded; using the original blood texture.");
+    if(stain_textures.count>BLOOD_STAIN_COUNT) log_message(L"Seven native blood stains and three selected red spill masks loaded.");
+    else log_message(L"Optional stain atlas unavailable; seven native blood stains loaded.");
+    wchar_t maps_message[128];
+    swprintf(maps_message,128,L"Stain texture maps: %u gloss atlases and %u normal atlases.",stain_textures.gloss_maps,stain_textures.normal_maps);
+    log_message(maps_message);
     int ok=install_slot(h,0x30f840,0xf42f0,(void *)update_particles,(void **)&next_update) &&
         install_slot(h,0x30f848,0xf43e0,(void *)spawn_particle,(void **)&next_spawn) &&
         install_slot(h,0x30f7a8,0xf5040,(void *)particle_tick,(void **)&next_particle_tick) &&
