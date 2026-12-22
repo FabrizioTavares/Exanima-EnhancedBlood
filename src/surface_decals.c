@@ -270,8 +270,9 @@ int decal_store_prune(DecalStore *store,uint32_t now,int limit,int lifetime) {
     memmove(store->items,store->items+remove,store->count*sizeof(*store->items));
     return 1;
 }
-int decal_store_add(DecalStore *store,const SurfaceHit *hit,float radius,uint32_t now,int limit,int lifetime) {
-    if(limit==0||!valid(hit->position)||!valid(hit->normal)||radius<=0||radius>100) return 0;
+int decal_store_add_styled(DecalStore *store,const SurfaceHit *hit,float radius,uint32_t now,int limit,
+                          int lifetime,DecalAppearance appearance) {
+    if(limit==0||!valid(hit->position)||!valid(hit->normal)||!isfinite(radius)||radius<=0||radius>100) return 0;
     decal_store_prune(store,now,limit,lifetime);
     for(size_t i=0;i<store->count;++i) {
         SurfaceDecal *d=&store->items[i];
@@ -280,7 +281,7 @@ int decal_store_add(DecalStore *store,const SurfaceHit *hit,float radius,uint32_
         float merge=fminf(radius,d->radius)*0.35f;
         if(dot(delta,delta)<merge*merge) {
             SurfaceDecal updated=*d;
-            updated.radius=fminf(60.0f,fmaxf(radius,d->radius)+2.0f);
+            /* A refreshed stain keeps its original size and selected atlas layer. */
             updated.born=now;
             memmove(d,d+1,(store->count-i-1)*sizeof(*d));
             store->items[store->count-1]=updated;
@@ -298,8 +299,12 @@ int decal_store_add(DecalStore *store,const SurfaceHit *hit,float radius,uint32_
         if(!items) return 0;
         store->items=items; store->capacity=capacity;
     }
-    store->items[store->count++]=(SurfaceDecal){hit->key,hit->position,hit->normal,radius,now};
+    store->items[store->count++]=(SurfaceDecal){hit->key,hit->position,hit->normal,radius,now,appearance};
     return 1;
+}
+int decal_store_add(DecalStore *store,const SurfaceHit *hit,float radius,uint32_t now,int limit,int lifetime) {
+    return decal_store_add_styled(store,hit,radius,now,limit,lifetime,
+        (DecalAppearance){.cosine=1,.intensity=1,.inverse_u=1,.inverse_v=1});
 }
 int decal_store_remove(DecalStore *store,SurfaceKey key) {
     size_t out=0;
@@ -339,7 +344,7 @@ int decal_snapshot_build(const DecalStore *store,DecalSnapshot *snapshot) {
     }
     size_t buckets=power2(entries*2+16), keys=power2(store->count*2+16);
     if(!buckets||!keys) return 0;
-    size_t total=1+buckets+store->count*2+entries*2;
+    size_t total=1+buckets+store->count*4+entries*2;
     if(total>MAX_INDEX)return 0; /* float indices in the GPU layout */
     /* Retain allocated buffers over revisions. Every occupied record is
        overwritten below; only the hash table needs clearing. */
@@ -356,18 +361,31 @@ int decal_snapshot_build(const DecalStore *store,DecalSnapshot *snapshot) {
         snapshot->keys=data;snapshot->key_capacity=keys;
     }
     DecalSnapshot next=*snapshot;
-    next.count=total;next.key_mask=keys-1;
+    next.count=total;next.key_mask=keys-1;next.max_chain=0;
     memset(next.keys,0,keys*sizeof(*next.keys));
-    next.data[0]=(GpuVec4){(float)(buckets-1),(float)store->count,0,0};
-    for(size_t i=0;i<buckets;++i)next.data[1+i].x=-1;
-    size_t records=1+buckets, cursor=records+store->count*2;
+    next.data[0]=(GpuVec4){(float)(buckets-1),(float)store->count,(float)total,0};
+    for(size_t i=0;i<buckets;++i)next.data[1+i]=(GpuVec4){-1,0,0,0};
+    size_t records=1+buckets, cursor=records+store->count*4;
     for(size_t i=0;i<store->count;++i) {
         const SurfaceDecal *d=&store->items[i];
-        size_t record=records+2*i;
+        size_t record=records+4*i;
         next.data[record]=(GpuVec4){d->position.x,d->position.y,d->position.z,d->radius};
         next.data[record+1]=(GpuVec4){d->normal.x,d->normal.y,d->normal.z,(float)(d->born-store->time_origin)/1000.0f};
+        /* Precompose the signed per-axis scale with the rotation once when
+           publishing a revision. The shader consumes the same transform
+           for every triplanar projection and every packed map. */
+        next.data[record+2]=(GpuVec4){d->appearance.cosine*d->appearance.inverse_u,
+            -d->appearance.sine*d->appearance.inverse_v,
+            (float)d->appearance.layer,d->appearance.intensity};
+        next.data[record+3]=(GpuVec4){d->appearance.sine*d->appearance.inverse_u,
+            d->appearance.cosine*d->appearance.inverse_v,
+            (float)d->appearance.blend_layer,d->appearance.blend_weight};
         size_t k=cell_hash(0,0,0,d->key)&next.key_mask;
-        while((next.keys[k].low||next.keys[k].high)&&!surface_key_equal(next.keys[k],d->key))k=(k+1)&next.key_mask;
+        size_t probes=0;
+        while((next.keys[k].low||next.keys[k].high)&&!surface_key_equal(next.keys[k],d->key)) {
+            if(++probes>=keys)return 0;
+            k=(k+1)&next.key_mask;
+        }
         next.keys[k]=d->key;
         int xmin=cell(d->position.x-d->radius),xmax=cell(d->position.x+d->radius);
         int ymin=cell(d->position.y-d->radius),ymax=cell(d->position.y+d->radius);
@@ -379,6 +397,8 @@ int decal_snapshot_build(const DecalStore *store,DecalSnapshot *snapshot) {
                     next.data[cursor]=(GpuVec4){(float)x,(float)y,(float)z,next.data[bucket].x};
                     next.data[cursor+1]=(GpuVec4){(float)d->key.low,(float)d->key.high,(float)d->key.signature,(float)record};
                     next.data[bucket].x=(float)cursor;
+                    unsigned chain=(unsigned)(++next.data[bucket].y);
+                    if(chain>next.max_chain)next.max_chain=chain;
                     cursor+=2;
                 }
     }
