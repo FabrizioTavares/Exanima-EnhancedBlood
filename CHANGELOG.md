@@ -1,41 +1,24 @@
-# Changelog
+# EnhancedBlood v0.9.1 — map decal layering
 
-## v0.8.0 — Advanced stain appearance
+## Changes
 
-### Added
+- Compose blood after Exanima's depth-biased map material queue so native dirt and other pre-placed surface overlays can remain visible underneath blood.
+- Preserve the native mesh and terrain projection shader, depth occlusion, stain appearance, particle physics, attachment, and lifetime behavior from v0.9.0.
+- Reuse selected indexed geometry with its original transform and raster state. In scenes with an empty native overlay queue, render blood immediately as before.
+- Scope the ordering change to two verified renderer call sites. Both native calls still run, and the native material flags, shaders, and render queue order are preserved.
+- Bound the transient queue to 512 draws and client-array staging to 4 MiB per world pass. GPU-backed meshes reuse existing buffers, and any unsupported draw or exhausted staging capacity falls back to immediate composition.
+- Keep the existing Surface diagnostics setting available for investigating the late pass and fallback behavior.
 
-- Independent gloss and normal strength controls (0–200%, default 100%).
-- Random horizontal and vertical mirroring, enabled by default.
-- Independent non-uniform UV scaling (0–50%, default 10%), composable with uniform size variation.
-- Alpha erosion (0–100%, default disabled).
-- Optional smooth value-noise distortion and strength control, disabled by default. The same warped UV and analytical derivatives are used across packed map channels.
-- Optional blending of two distinct stain patterns with randomized secondary contribution and adjustable blend amount, disabled by default.
+## Validation
 
-### Performance and stability
+- Windows x64 build completed with strict warnings-as-errors.
+- An OpenGL regression reproduced the original overwrite using a depth-preserving map overlay, then confirmed that delayed composition restores the expected blood pixels.
+- Tested GPU-backed geometry, client indices, fully client-backed geometry, terrain, scene invalidation, and restoration of native GL state.
+- Existing CPU and GPU regressions passed for collision and receiver routing, moving attachments, terrain, material variations, lifetime/count limits, spatial caching, and bleeding.
+- The player confirmed v0.9.0 in Exanima. v0.9.1 still requires in-game confirmation on actual overlapping map decals.
 
-- Precompose random rotation, mirroring and independent axis scaling when publishing changed decal records.
-- Cache appearance uniforms and refresh them only when settings change.
-- Keep optional noise evaluation and second texture sampling behind independent disabled-by-default controls.
-- Suppress repeated GPU storage allocation attempts after failure. Retain CPU decals and retry on changes with a one-second backoff, or when expiry becomes due.
-- Retain the validated, strictly bounded spatial traversal introduced in v0.7.0.
+## Installation
 
-### Validation
+Close Exanima and replace the DLL and Hearth manifest under HearthLoader/Mods. Existing settings are retained. No new setting is required. Enable Surface diagnostics if a native decal still covers blood.
 
-Real OpenGL tests verified distinct output from the appearance controls, isolated and combined optional effects, restoration of the original output when disabled, independent scale and mirror selection, texture state restoration, invalid chain handling and recovery from simulated storage failure. Existing surface and decal-limit regression tests passed. The mod also initialized in Exanima with all 23 settings registered.
-
-## v0.7.0 — Individual stain textures and shader safety
-
-- Replaced full-atlas and low-resolution recrops with ten isolated 512 × 512 stain texture layers: seven individual blood patterns and three selected red spills.
-- Decoded the original diffuse, gloss and tangent-space normal maps at their highest available mip level. Applied blood-red tint and view-dependent material detail over native lighting.
-- Added random size variation (default 10%, one-sided reduction) and adjustable stain blur using hardware mipmap filtering.
-- Selected each stain's layer, rotation, size and intensity at impact. Merging retains its appearance and refreshes its lifetime.
-- Replaced manual shader texture interpolation with hardware-filtered texture arrays and isolated mipmaps.
-- Rebuilt spatial snapshots only on changes and scheduled CPU expiry for the next stain due to expire.
-- Validated GPU buffer ranges and restricted each spatial bucket to 256 recent candidates, terminating malformed or cyclic chains safely.
-- Restored texture and storage bindings after the dedicated decal pass.
-
-The v0.7.0 visual improvements were confirmed in-game. Tests retained over 5,000 decals with both limits disabled and verified moving-surface attachment, fading and OpenGL state preservation.
-
-## v0.6.1 — Initial public release
-
-The previous public release introduced the dedicated decal shader and addressed loading and exploration stutters.
+For technical details, see MAP_DECAL_RENDERING.md and the existing terrain findings.
